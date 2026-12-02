@@ -320,6 +320,10 @@ On Fedora, you can install these libraries with the following command::
 
     sudo dnf install systemd-devel parted-devel
 
+On openSUSE, you can install these libraries with the following command::
+
+    sudo zypper install systemd-devel parted-devel
+
 Compile the extra applications
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
