@@ -86,15 +86,39 @@ PASS=0; FAIL=0; SKIP=0; FAILED=""
 OUT=""; RC=0
 DID_WRITE=0
 
-pass() { PASS=$((PASS+1)); echo "PASS  $1"; }
+NUM=0; TOTAL_N=0; APPROX=""; TSTART=$SECONDS
+SEC_NAME=""; SEC_T0=$SECONDS
+
+fmt_time() { # SECONDS
+	local s=$1
+	if [ "$s" -ge 3600 ]; then
+		printf '%dh%02dm%02ds' $((s / 3600)) $((s % 3600 / 60)) $((s % 60))
+	else
+		printf '%dm%02ds' $((s / 60)) $((s % 60))
+	fi
+}
+
+# result KIND NAME [REASON]: one numbered line with the time since the last one.
+result() {
+	local el=$((SECONDS - TSTART))
+	NUM=$((NUM+1))
+	# The planned total comes from a dry pass; if it was off, say so with "~".
+	if [ "$NUM" -gt "$TOTAL_N" ]; then TOTAL_N=$NUM; APPROX="~"; fi
+	printf '%-4s  [ %d / %s%d ]  (%s)  %s  %s\n' "$1" "$NUM" "$APPROX" \
+		"$TOTAL_N" "$(fmt_time "$el")" "$2" "${3:-}"
+	TSTART=$SECONDS
+}
+
+pass() { PASS=$((PASS+1)); result PASS "$1"; }
 fail() { FAIL=$((FAIL+1)); FAILED="$FAILED
-  $1"; echo "FAIL  $1  ${2:-}"; }
-skip() { SKIP=$((SKIP+1)); echo "SKIP  $1  ${2:-}"; }
+  $1"; result FAIL "$1" "${2:-}"; }
+skip() { SKIP=$((SKIP+1)); result SKIP "$1" "${2:-}"; }
 
 # run NAME WANT cmd...    WANT is 0 or nz. Sets OUT and RC.
 run() {
 	local name=$1 want=$2
 	shift 2
+	TSTART=$SECONDS
 	echo; echo "--- $name"; echo "\$ $*"
 	OUT=$("$@" 2>&1); RC=$?
 	echo "$OUT"; echo "[exit $RC]"
@@ -130,7 +154,16 @@ want_section() {
 	return 1
 }
 
-section() { echo; echo "=================== $1 ==================="; }
+end_section() {
+	[ -n "$SEC_NAME" ] && echo "--- section time: $(fmt_time $((SECONDS - SEC_T0)))  ($SEC_NAME)"
+	return 0
+}
+
+section() {
+	end_section
+	echo; echo "=================== $1 ==================="
+	SEC_NAME=$1; SEC_T0=$SECONDS; TSTART=$SECONDS
+}
 
 unmount() { diskutil unmountDisk force "$DISK" >/dev/null 2>&1; return 0; }
 
@@ -443,17 +476,44 @@ restore() {
 		&& echo "card restored" || echo "WARNING: could not restore the card"
 }
 
-want_section cli         && sec_cli
-want_section list        && sec_list
-want_section matrix      && sec_matrix
-want_section reject      && sec_reject
-want_section rw          && sec_rw
-want_section probe       && sec_probe
-want_section brew        && sec_brew
-want_section destructive && sec_destructive
-# retest runs only when asked for by name.
-case " $SECTIONS " in *" retest "*) sec_retest ;; esac
+run_sections() {
+	want_section cli         && sec_cli
+	want_section list        && sec_list
+	want_section matrix      && sec_matrix
+	want_section reject      && sec_reject
+	want_section rw          && sec_rw
+	want_section probe       && sec_probe
+	want_section brew        && sec_brew
+	want_section destructive && sec_destructive
+	# retest runs only when asked for by name.
+	case " $SECTIONS " in *" retest "*) sec_retest ;; esac
+	return 0
+}
+
+# Count the tests without touching the disk: run every section with the
+# commands stubbed out.  This runs in a subshell, so nothing leaks out.
+dry_count() {
+	run() { OUT=""; RC=0; return 0; }
+	pass() { NUM=$((NUM+1)); }
+	fail() { NUM=$((NUM+1)); }
+	skip() { NUM=$((NUM+1)); }
+	section() { :; }
+	sleep() { :; }
+	unmount() { :; }
+	mount_part() { MP=/nonexistent-dry; return 0; }
+	prep_fat32() { MP=/nonexistent-dry; return 0; }
+	MP=/nonexistent-dry
+	run_sections
+	echo "$NUM"
+}
+TOTAL_N=$(dry_count 2>/dev/null | tail -1)
+case $TOTAL_N in ''|*[!0-9]*) TOTAL_N=0 ;; esac
+echo "Tests planned: $TOTAL_N"
+
+START=$SECONDS
+run_sections
 restore
+end_section
 
 echo
 echo "=================== SUMMARY ==================="
@@ -461,6 +521,7 @@ echo "PASS: $PASS   FAIL: $FAIL   SKIP: $SKIP"
 if [ "$FAIL" -gt 0 ]; then
 	echo "Failed tests:$FAILED"
 fi
+echo "Total time: $(fmt_time $((SECONDS - START)))"
 echo "Finished: $(date)"
 echo "Send me: $LOG"
 [ "$FAIL" -eq 0 ]
