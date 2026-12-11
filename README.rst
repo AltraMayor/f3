@@ -128,10 +128,9 @@ If you want to install f3write and f3read, run the following command::
 Compile stable software on Apple Mac
 ------------------------------------
 
-f3write and f3read can be installed on Mac, but currently f3probe, f3fix, and
-f3brew `require Linux <#the-extra-applications-for-linux>`__.  To use them on
-Mac, use the `Docker Installation <#docker>`__.  For f3write and f3read, read
-on.
+f3write and f3read can be installed on Mac.  f3probe, f3brew, and f3fix
+can be built from source on Mac (see `The extra applications on Mac
+<#the-extra-applications-on-mac>`__).  For f3write and f3read, read on.
 
 Using HomeBrew
 ~~~~~~~~~~~~~~
@@ -199,6 +198,47 @@ for details.
    installed argp-standalone::
 
        make ARGP=/opt/local
+
+The extra applications on Mac
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+After following the steps above, build f3probe, f3brew, and f3fix with::
+
+    make extra
+
+Before running them, find the drive with ``diskutil list``,
+and unmount its volumes, otherwise macOS refuses to open the drive::
+
+    diskutil unmountDisk /dev/diskN
+
+Run the applications as root on the whole disk, not on a partition
+(``/dev/diskNsM``).  The raw device ``/dev/rdiskN`` is much faster than
+``/dev/diskN``::
+
+    sudo ./build/f3probe --destructive --time-ops /dev/rdiskN
+
+f3brew resets USB drives on Mac like on Linux (f3probe never resets the
+drive).  f3brew's default,
+``--reset-type=0``, asks you to unplug and plug back the drive.
+``--reset-type=1`` makes macOS re-enumerate the USB device, so no manual
+action is needed::
+
+    sudo ./build/f3brew --reset-type=1 /dev/rdiskN
+
+A drive that is not USB, such as a built-in SD card slot, cannot be reset;
+run f3brew with ``--reset-type=2`` for it::
+
+    sudo ./build/f3brew --reset-type=2 /dev/rdiskN
+
+f3fix does not use libparted on Mac.  It writes an MBR (``--disk-type=msdos``,
+the default) or a GPT (``--disk-type=gpt``) with a single partition, and
+formats it with the system's ``newfs_msdos`` (``--fs-type=fat32``, the
+default) or ``newfs_exfat`` (``--fs-type=exfat``).  An MBR cannot address
+drives beyond 2 TB; use ``--disk-type=gpt`` for them.  f3fix refuses
+to run if any volume of the drive is mounted::
+
+    sudo ./build/f3fix --last-sec=16477878 /dev/rdiskN
+    sudo ./build/f3fix --disk-type=gpt --fs-type=exfat --last-sec=16477878 /dev/rdiskN
 
 Docker
 ------
@@ -328,8 +368,8 @@ Compile the extra applications
     make extra
 
 .. note::
-   - The extra applications are only compiled and tested on Linux
-     platform.
+   - The extra applications are compiled and tested on Linux and
+     macOS; see section "The extra applications on Mac".
    - Please do not e-mail me saying that you want the extra
      applications to run on your platform; I already know that.
    - If you want the extra applications to run on your platform, help
@@ -422,9 +462,24 @@ personalize F3 to your specific needs:
 
   Use example: ``sudo scripts/f3-drive-test-macos.sh disk8 DRIVE4 --cooldown 1800 --reads 3``.
 
+- ``scripts/f3-tools-test-macos.sh`` - macOS-only test suite for the F3
+  tools themselves, not for a drive.  It runs every switch of f3write,
+  f3read, f3probe, f3brew, and f3fix on a disk you give it, reads back the
+  MBR or GPT that f3fix wrote and checks its CRCs, checks that bad input is
+  rejected, and tests the f3brew USB reset.  It **erases the disk**, refuses
+  internal disks, and needs you to type the disk name to continue.  Build
+  the tools first with ``make && make extra``.
+
+  Use example: ``sudo scripts/f3-tools-test-macos.sh /dev/diskN``.
+
+  Use example: ``sudo DESTRUCTIVE=1 MANUAL=1 scripts/f3-tools-test-macos.sh /dev/diskN probe brew``.
+
+  ``scripts/verify_table.py`` is a helper of this script.
+
 Please notice that all scripts and use examples above assume that
 f3write, f3read, and the scripts are in the same folder.
-``scripts/f3-drive-test-macos.sh`` is the exception: it looks for f3write
+``scripts/f3-drive-test-macos.sh`` and ``scripts/f3-tools-test-macos.sh`` are
+the exceptions: it looks for f3write
 and f3read in your ``PATH`` first, and falls back to the ``build/``
 directory of this repository.
 
