@@ -476,6 +476,18 @@ personalize F3 to your specific needs:
 
   ``scripts/verify_table.py`` is a helper of this script.
 
+- ``scripts/f3-tools-test-linux.sh`` - the Linux counterpart of the script
+  above.  It takes ``/dev/sdX`` (or ``/dev/mmcblkN``), refuses the root disk
+  and non-removable disks, formats the partition that f3fix creates with
+  ``mkfs.vfat`` because f3fix does not format on Linux, and checks that
+  f3fix rejects ExFAT.  It needs ``util-linux``, ``dosfstools``, and
+  ``parted``.  Both scripts number each test, time it, and print the total
+  time.  f3probe ``--min-memory`` can take hours on a 32 GB card.
+
+  Use example: ``sudo scripts/f3-tools-test-linux.sh /dev/sdX``.
+
+  Use example: ``sudo DESTRUCTIVE=1 MANUAL=1 scripts/f3-tools-test-linux.sh /dev/sdX probe brew``.
+
 Please notice that all scripts and use examples above assume that
 f3write, f3read, and the scripts are in the same folder.
 ``scripts/f3-drive-test-macos.sh`` and ``scripts/f3-tools-test-macos.sh`` are
