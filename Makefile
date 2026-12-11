@@ -6,6 +6,9 @@ SRC_DIR = src
 
 TARGETS = $(BUILD_DIR)/f3write $(BUILD_DIR)/f3read
 EXTRA_TARGETS = $(BUILD_DIR)/f3probe $(BUILD_DIR)/f3brew $(BUILD_DIR)/f3fix
+# libudev is Linux-only; on macOS, libdevs.c talks to the disk directly.
+UDEV_LIBS = -ludev
+PARTED_LIBS = -lparted
 
 PREFIX = /usr/local
 INSTALL = install
@@ -24,6 +27,12 @@ ifneq ($(OS), Linux)
 	endif
 	CFLAGS += -I$(ARGP)/include
 	LDFLAGS += -L$(ARGP)/lib -largp
+endif
+ifeq ($(OS), Darwin)
+	# IOKit finds and resets the USB device behind a disk.
+	UDEV_LIBS = -framework IOKit -framework CoreFoundation
+	# libparted is not available on macOS; f3fix writes the MBR itself.
+	PARTED_LIBS =
 endif
 
 all: $(TARGETS)
@@ -64,13 +73,13 @@ $(BUILD_DIR)/f3read: $(BUILD_DIR)/libutils.o $(BUILD_DIR)/libfile.o $(BUILD_DIR)
 	$(CC) -o $@ $^ $(LDFLAGS) -lm
 
 $(BUILD_DIR)/f3probe: $(BUILD_DIR)/libutils.o $(BUILD_DIR)/libflow.o $(BUILD_DIR)/libdevs.o $(BUILD_DIR)/libprobe.o $(BUILD_DIR)/f3probe.o
-	$(CC) -o $@ $^ $(LDFLAGS) -lm -ludev
+	$(CC) -o $@ $^ $(LDFLAGS) -lm $(UDEV_LIBS)
 
 $(BUILD_DIR)/f3brew: $(BUILD_DIR)/libutils.o $(BUILD_DIR)/libflow.o $(BUILD_DIR)/libdevs.o $(BUILD_DIR)/f3brew.o
-	$(CC) -o $@ $^ $(LDFLAGS) -lm -ludev
+	$(CC) -o $@ $^ $(LDFLAGS) -lm $(UDEV_LIBS)
 
 $(BUILD_DIR)/f3fix: $(BUILD_DIR)/libutils.o $(BUILD_DIR)/f3fix.o
-	$(CC) -o $@ $^ $(LDFLAGS) -lparted
+	$(CC) -o $@ $^ $(LDFLAGS) $(PARTED_LIBS)
 
 -include $(BUILD_DIR)/*.d
 
