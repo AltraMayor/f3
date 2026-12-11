@@ -30,11 +30,13 @@ GEN_MIN(ui, unsigned int)
 GEN_MIN(ul, unsigned long)
 GEN_MIN(ull, unsigned long long)
 
+#ifndef MIN
 #define MIN(a, b) _Generic(1 ? (a) : (b),	\
 	unsigned int: ui_min,			\
 	unsigned long: ul_min,			\
 	unsigned long long: ull_min		\
 	)(a, b)
+#endif
 
 typedef void (*progress_cb)(unsigned int indent, const char *format, ...);
 

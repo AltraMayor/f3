@@ -1,6 +1,10 @@
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
+/* On macOS, _POSIX_C_SOURCE hides Darwin extensions such as F_NOCACHE
+ * and the DKIOC* ioctls; _DARWIN_C_SOURCE brings them back.
+ */
+#define _DARWIN_C_SOURCE
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,9 +20,22 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#ifdef __APPLE__
+/* DKIOCGETBLOCKCOUNT and DKIOCGETBLOCKSIZE replace Linux's
+ * BLKGETSIZE64 and BLKSSZGET.
+ */
+#include <sys/disk.h>
+#include <sys/wait.h>
+/* IOKit finds the USB device behind a disk, and resets it. */
+#include <IOKit/IOKitLib.h>
+#include <IOKit/IOCFPlugIn.h>
+#include <IOKit/usb/IOUSBLib.h>
+#include <CoreFoundation/CoreFoundation.h>
+#else
 #include <linux/fs.h>
 #include <linux/usbdevice_fs.h>
 #include <libudev.h>
+#endif
 
 #include "libutils.h"
 #include "libdevs.h"
@@ -466,13 +483,42 @@ static int bdev_write_blocks(struct device *dev, const char *buf,
 	rc = fsync(bdev->fd);
 	if (rc)
 		return rc;
+#ifdef __APPLE__
+	/* macOS has no posix_fadvise(); the cache is already bypassed
+	 * by F_NOCACHE in bdev_open(), so there is nothing to drop.
+	 */
+	return 0;
+#else
 	return posix_fadvise(bdev->fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
 }
 
 static inline int bdev_open(const char *filename)
 {
+#ifdef __APPLE__
+	/* macOS has no O_DIRECT. F_NOCACHE is the equivalent:
+	 * it makes reads and writes bypass the unified buffer cache,
+	 * so f3 sees what is really stored on the drive.
+	 */
+	int fd = open(filename, O_RDWR);
+	if (fd < 0)
+		return fd;
+	if (fcntl(fd, F_NOCACHE, 1) < 0) {
+		int saved_errno = errno;
+		close(fd);
+		errno = saved_errno;
+		return -1;
+	}
+	return fd;
+#else
 	return open(filename, O_RDWR | O_DIRECT);
+#endif
 }
+
+#ifndef __APPLE__
+/* Everything from here to bdev_usb_reset() relies on libudev and
+ * Linux's usbdevfs, so it is only built on Linux.
+ */
 
 static struct udev_device *map_dev_to_usb_dev(struct udev_device *dev)
 {
@@ -815,6 +861,427 @@ static int bdev_usb_reset(struct device *dev)
 	return 0;
 }
 
+#endif	/* !__APPLE__ */
+
+#ifdef __APPLE__
+
+/* Identity of the USB device behind a disk. The BSD name of a disk can
+ * change after a reset, so a disk is recognized by its USB vendor,
+ * product, and serial number, and its size.
+ */
+struct usb_id {
+	char		serial[128];
+	uint64_t	vendor;
+	uint64_t	product;
+	uint64_t	size_byte;
+	/* Registry ID of the IOMedia; it changes when the disk comes back,
+	 * which tells the returned disk from the one being reset.
+	 */
+	uint64_t	entry_id;
+};
+
+static bool iokit_str_prop(io_registry_entry_t e, const char *name,
+	char *buf, size_t len)
+{
+	CFStringRef key = CFStringCreateWithCString(NULL, name,
+		kCFStringEncodingUTF8);
+	CFTypeRef v;
+	bool ok = false;
+
+	if (!key)
+		return false;
+	v = IORegistryEntryCreateCFProperty(e, key, kCFAllocatorDefault, 0);
+	CFRelease(key);
+	if (!v)
+		return false;
+	if (CFGetTypeID(v) == CFStringGetTypeID())
+		ok = CFStringGetCString((CFStringRef)v, buf, len,
+			kCFStringEncodingUTF8);
+	CFRelease(v);
+	return ok;
+}
+
+static bool iokit_num_prop(io_registry_entry_t e, const char *name,
+	uint64_t *out)
+{
+	CFStringRef key = CFStringCreateWithCString(NULL, name,
+		kCFStringEncodingUTF8);
+	CFTypeRef v;
+	bool ok = false;
+	int64_t n = 0;
+
+	if (!key)
+		return false;
+	v = IORegistryEntryCreateCFProperty(e, key, kCFAllocatorDefault, 0);
+	CFRelease(key);
+	if (!v)
+		return false;
+	if (CFGetTypeID(v) == CFNumberGetTypeID() &&
+			CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &n)) {
+		*out = n;
+		ok = true;
+	}
+	CFRelease(v);
+	return ok;
+}
+
+static bool iokit_bool_prop(io_registry_entry_t e, const char *name)
+{
+	CFStringRef key = CFStringCreateWithCString(NULL, name,
+		kCFStringEncodingUTF8);
+	CFTypeRef v;
+	bool ret = false;
+
+	if (!key)
+		return false;
+	v = IORegistryEntryCreateCFProperty(e, key, kCFAllocatorDefault, 0);
+	CFRelease(key);
+	if (!v)
+		return false;
+	if (CFGetTypeID(v) == CFBooleanGetTypeID())
+		ret = CFBooleanGetValue((CFBooleanRef)v);
+	CFRelease(v);
+	return ret;
+}
+
+/* Parse "/dev/diskN" or "/dev/rdiskN" (or the same without "/dev/").
+ * Write "diskN" into @bsd, and set @raw if the name starts with "rdisk".
+ */
+static bool bsd_name_from_filename(const char *filename,
+	char *bsd, size_t len, bool *raw)
+{
+	const char *base = strrchr(filename, '/');
+
+	base = base ? base + 1 : filename;
+	*raw = (*base == 'r');
+	if (*raw)
+		base++;
+	if (strncmp(base, "disk", 4) || strlen(base) >= len)
+		return false;
+	strcpy(bsd, base);
+	return true;
+}
+
+/* Return the retained IOMedia of disk @bsd, or 0. */
+static io_service_t media_from_bsd_name(const char *bsd)
+{
+	return IOServiceGetMatchingService(kIOMainPortDefault,
+		IOBSDNameMatching(kIOMainPortDefault, 0, bsd));
+}
+
+/* Return the retained USB device above @media, or 0. */
+static io_service_t usb_device_above(io_service_t media)
+{
+	io_registry_entry_t cur = media;
+
+	IOObjectRetain(cur);
+	for (;;) {
+		io_registry_entry_t parent;
+
+		if (IOObjectConformsTo(cur, "IOUSBHostDevice") ||
+				IOObjectConformsTo(cur, "IOUSBDevice"))
+			return cur;
+		if (IORegistryEntryGetParentEntry(cur, kIOServicePlane,
+				&parent) != KERN_SUCCESS) {
+			IOObjectRelease(cur);
+			return 0;
+		}
+		IOObjectRelease(cur);
+		cur = parent;
+	}
+}
+
+/* Fill @id for the disk @media. Return false if it isn't a USB disk. */
+static bool usb_id_of_media(io_service_t media, struct usb_id *id)
+{
+	io_service_t usb = usb_device_above(media);
+
+	if (!usb)
+		return false;
+	memset(id, 0, sizeof(*id));
+	/* The serial number is optional. */
+	iokit_str_prop(usb, "USB Serial Number", id->serial, sizeof(id->serial));
+	iokit_num_prop(usb, "idVendor", &id->vendor);
+	iokit_num_prop(usb, "idProduct", &id->product);
+	iokit_num_prop(media, "Size", &id->size_byte);
+	IORegistryEntryGetRegistryEntryID(media, &id->entry_id);
+	IOObjectRelease(usb);
+	return true;
+}
+
+/* Look for a whole disk behind the USB device @want, other than
+ * the disk @want itself. Return true and the BSD name in @bsd if found.
+ */
+static bool find_returned_disk(const struct usb_id *want,
+	struct usb_id *found, char *bsd, size_t bsd_len)
+{
+	io_iterator_t it;
+	io_service_t m;
+	bool ok = false;
+
+	if (IOServiceGetMatchingServices(kIOMainPortDefault,
+			IOServiceMatching("IOMedia"), &it) != KERN_SUCCESS)
+		return false;
+	while (!ok && (m = IOIteratorNext(it))) {
+		struct usb_id id;
+
+		if (iokit_bool_prop(m, "Whole") && usb_id_of_media(m, &id) &&
+				id.entry_id != want->entry_id &&
+				id.vendor == want->vendor &&
+				id.product == want->product &&
+				!strcmp(id.serial, want->serial) &&
+				iokit_str_prop(m, "BSD Name", bsd, bsd_len)) {
+			*found = id;
+			ok = true;
+		}
+		IOObjectRelease(m);
+	}
+	IOObjectRelease(it);
+	return ok;
+}
+
+/* Wait until the USB drive @want returns as a new disk with the same
+ * size. @timeout_s is zero to wait forever.
+ */
+static int wait_for_return(const struct usb_id *want, unsigned int timeout_s,
+	char *bsd, size_t bsd_len)
+{
+	unsigned int waited_ms = 0;
+
+	for (;;) {
+		struct usb_id found;
+
+		if (find_returned_disk(want, &found, bsd, bsd_len)) {
+			if (found.size_byte == want->size_byte)
+				return 0;
+			printf("\nThe reset failed. The drive returned with %"
+				PRIu64 " Bytes instead of %" PRIu64
+				" Bytes.\nPlease try to unplug and plug it back again.\n\n",
+				found.size_byte, want->size_byte);
+			fflush(stdout);
+			return - ENXIO;
+		}
+		if (timeout_s && waited_ms >= timeout_s * 1000) {
+			printf("\nThe reset failed. The drive did not come back.\n\n");
+			fflush(stdout);
+			return - ETIMEDOUT;
+		}
+		/* Poll fast after an automatic reset, and slowly while
+		 * the user is expected to replug the drive.
+		 */
+		usleep(timeout_s ? 200000 : 1000000);
+		waited_ms += timeout_s ? 200 : 1000;
+	}
+}
+
+/* Unmount all volumes of disk @bsd; macOS mounts them again after a reset,
+ * and an open disk can't be written while one of them is mounted.
+ */
+static void unmount_disk(const char *bsd)
+{
+	char path[64];
+	char *argv[] = {
+		(char *)"diskutil", (char *)"unmountDisk", (char *)"force",
+		path, NULL
+	};
+	pid_t pid;
+	int status;
+
+	snprintf(path, sizeof(path), "/dev/%s", bsd);
+	pid = fork();
+	if (pid < 0)
+		return;
+	if (pid == 0) {
+		int null = open("/dev/null", O_WRONLY);
+		if (null >= 0) {
+			dup2(null, STDOUT_FILENO);
+			dup2(null, STDERR_FILENO);
+		}
+		execv("/usr/sbin/diskutil", argv);
+		_exit(127);
+	}
+	waitpid(pid, &status, 0);
+}
+
+/* Open the disk @bsd after a reset, and make it the device of @bdev. */
+static int reopen_after_reset(struct block_device *bdev, const char *bsd,
+	bool raw)
+{
+	char path[64];
+	char *dup;
+	int i, rc = 0;
+
+	snprintf(path, sizeof(path), "/dev/%s%s", raw ? "r" : "", bsd);
+	dup = strdup(path);
+	if (!dup)
+		return - ENOMEM;
+	free((void *)bdev->filename);
+	bdev->filename = dup;
+
+	for (i = 0; i < 40; i++) {
+		bdev->fd = bdev_open(path);
+		if (bdev->fd >= 0)
+			return 0;
+		rc = - errno;
+		if (rc != - EBUSY && rc != - ENOENT && rc != - ENXIO)
+			break;
+		/* The device node may take a moment to appear, and macOS
+		 * may have mounted the volumes again.
+		 */
+		if (rc == - EBUSY)
+			unmount_disk(bsd);
+		usleep(250000);
+	}
+	errno = - rc;
+	warn("Can't reopen device `%s'", path);
+	return rc;
+}
+
+/* Identify the USB drive behind the open device @bdev. */
+static int identify_usb_drive(struct block_device *bdev,
+	char *bsd, size_t bsd_len, bool *raw, struct usb_id *id)
+{
+	io_service_t media;
+	bool ok;
+
+	if (bsd_name_from_filename(bdev->filename, bsd, bsd_len, raw) &&
+			(media = media_from_bsd_name(bsd))) {
+		ok = usb_id_of_media(media, id);
+		IOObjectRelease(media);
+		if (ok)
+			return 0;
+		warnx("Block device `%s' is not backed by a USB device",
+			bdev->filename);
+	} else {
+		warnx("Can't find device `%s'", bdev->filename);
+	}
+	return - EINVAL;
+}
+
+static int bdev_manual_usb_reset(struct device *dev)
+{
+	struct block_device *bdev = dev_bdev(dev);
+	struct usb_id id;
+	char bsd[64], new_bsd[64];
+	bool raw;
+	int rc;
+
+	if (bdev->fd < 0) {
+		/* We don't have a device open.
+		 * This can happen when the previous reset failed, and
+		 * a reset is being called again.
+		 */
+		return - EBADF;
+	}
+
+	rc = identify_usb_drive(bdev, bsd, sizeof(bsd), &raw, &id);
+	if (rc)
+		return rc;
+
+	/* Close @bdev->fd before the drive is removed. */
+	assert(!close(bdev->fd));
+	bdev->fd = -1;
+
+	printf("Please unplug and plug back the USB drive. Waiting...");
+	fflush(stdout);
+	rc = wait_for_return(&id, 0, new_bsd, sizeof(new_bsd));
+	if (rc)
+		return rc;
+	printf(" Thanks\n\n");
+
+	return reopen_after_reset(bdev, new_bsd, raw);
+}
+
+/* Make the USB device re-enumerate, as if it were unplugged and plugged
+ * back. Plain ResetDevice() doesn't make macOS drop the disk.
+ */
+static int usb_reenumerate(io_service_t usb)
+{
+	IOCFPlugInInterface **plug = NULL;
+	IOUSBDeviceInterface942 **usb_dev = NULL;
+	SInt32 score;
+	kern_return_t kr;
+	HRESULT hr;
+
+	kr = IOCreatePlugInInterfaceForService(usb,
+		kIOUSBDeviceUserClientTypeID, kIOCFPlugInInterfaceID,
+		&plug, &score);
+	if (kr != KERN_SUCCESS || !plug) {
+		warnx("Can't access the USB device (IOKit error 0x%x)", kr);
+		return - EIO;
+	}
+	hr = (*plug)->QueryInterface(plug,
+		CFUUIDGetUUIDBytes(kIOUSBDeviceInterfaceID942),
+		(LPVOID *)&usb_dev);
+	(*plug)->Release(plug);
+	if (hr || !usb_dev) {
+		warnx("Can't query the USB device interface");
+		return - EIO;
+	}
+
+	kr = (*usb_dev)->USBDeviceOpenSeize(usb_dev);
+	if (kr != KERN_SUCCESS) {
+		warnx("Can't open the USB device (IOKit error 0x%x)", kr);
+		(*usb_dev)->Release(usb_dev);
+		return - EIO;
+	}
+	kr = (*usb_dev)->USBDeviceReEnumerate(usb_dev, 0);
+	(*usb_dev)->USBDeviceClose(usb_dev);
+	(*usb_dev)->Release(usb_dev);
+	if (kr != KERN_SUCCESS) {
+		warnx("Can't reset the USB device (IOKit error 0x%x)", kr);
+		return - EIO;
+	}
+	return 0;
+}
+
+static int bdev_usb_reset(struct device *dev)
+{
+	struct block_device *bdev = dev_bdev(dev);
+	struct usb_id id;
+	char bsd[64], new_bsd[64];
+	io_service_t media, usb;
+	bool raw;
+	int rc;
+
+	if (bdev->fd < 0) {
+		/* We don't have a device open.
+		 * This can happen when the previous reset failed, and
+		 * a reset is being called again.
+		 */
+		return - EBADF;
+	}
+
+	rc = identify_usb_drive(bdev, bsd, sizeof(bsd), &raw, &id);
+	if (rc)
+		return rc;
+	media = media_from_bsd_name(bsd);
+	usb = media ? usb_device_above(media) : 0;
+	if (media)
+		IOObjectRelease(media);
+	if (!usb) {
+		warnx("Can't find the USB device of `%s'", bdev->filename);
+		return - EINVAL;
+	}
+
+	assert(!close(bdev->fd));
+	bdev->fd = -1;
+	rc = usb_reenumerate(usb);
+	IOObjectRelease(usb);
+	if (rc) {
+		/* Leave the device usable for a later call. */
+		bdev->fd = bdev_open(bdev->filename);
+		return rc;
+	}
+
+	rc = wait_for_return(&id, 60, new_bsd, sizeof(new_bsd));
+	if (rc)
+		return rc;
+	return reopen_after_reset(bdev, new_bsd, raw);
+}
+
+#endif	/* __APPLE__ */
+
 static int bdev_none_reset(struct device *dev)
 {
 	UNUSED(dev);
@@ -834,6 +1301,7 @@ static const char *bdev_get_filename(struct device *dev)
 	return dev_bdev(dev)->filename;
 }
 
+#ifndef __APPLE__
 static struct udev_device *map_partition_to_disk(struct udev_device *dev)
 {
 	struct udev_device *disk_dev;
@@ -848,12 +1316,164 @@ static struct udev_device *map_partition_to_disk(struct udev_device *dev)
 	 */
 	return udev_device_ref(disk_dev);
 }
+#endif	/* !__APPLE__ */
 
 /* XXX This is borrowing from glibc.
  * A better solution would be to return proper errors,
  * so callers write their own messages.
  */
 extern const char *__progname;
+
+#ifdef __APPLE__
+
+/* macOS names whole disks /dev/diskN or /dev/rdiskN ("r" = raw,
+ * unbuffered, and much faster), and their partitions /dev/diskNsM.
+ * Return true if @filename names a partition, and write the name of
+ * its whole disk into @disk_name.
+ */
+static bool macos_is_partition(const char *filename,
+	char *disk_name, size_t disk_name_len)
+{
+	const char *base = strrchr(filename, '/');
+	const char *prefix = "disk";
+	unsigned int disk_n, part_n;
+	int n = 0;
+
+	base = base ? base + 1 : filename;
+	if (*base == 'r') {
+		prefix = "rdisk";
+		base++;
+	}
+	if (sscanf(base, "disk%us%u%n", &disk_n, &part_n, &n) == 2 &&
+			base[n] == '\0') {
+		snprintf(disk_name, disk_name_len, "/dev/%s%u",
+			prefix, disk_n);
+		return true;
+	}
+	return false;
+}
+
+struct device *create_block_device(const char *filename, enum reset_type rt)
+{
+	struct block_device *bdev;
+	struct stat fd_stat;
+	char disk_name[64];
+	uint64_t block_count;
+	uint32_t block_size;
+	int block_order;
+
+	if (macos_is_partition(filename, disk_name, sizeof(disk_name))) {
+		fprintf(stderr, "Device `%s' is a partition of disk device `%s'.\n"
+			"You must run %s on the disk device as follows:\n"
+			"%s %s\n",
+			filename, disk_name, __progname, __progname, disk_name);
+		return NULL;
+	}
+
+	bdev = malloc(sizeof(*bdev));
+	if (!bdev)
+		goto error;
+
+	bdev->filename = strdup(filename);
+	if (!bdev->filename)
+		goto bdev;
+
+	bdev->fd = bdev_open(filename);
+	if (bdev->fd < 0) {
+		if (errno == EACCES && getuid()) {
+			fprintf(stderr, "Your user doesn't have access to device `%s'.\n"
+				"Try to run this program as root:\n"
+				"sudo %s %s\n"
+				"In case you don't have access to root, use f3write/f3read.\n",
+				filename, __progname, filename);
+		} else if (errno == EBUSY) {
+			/* macOS refuses to open a disk for writing while
+			 * any of its volumes is mounted.
+			 */
+			fprintf(stderr, "Device `%s' is busy.\n"
+				"Unmount its volumes first:\n"
+				"diskutil unmountDisk %s\n",
+				filename, filename);
+		} else {
+			err(errno, "Can't open device `%s'", filename);
+		}
+		goto filename;
+	}
+
+	/* /dev/diskN is a block device, but /dev/rdiskN is
+	 * a character device; both are fine.
+	 */
+	assert(!fstat(bdev->fd, &fd_stat));
+	if (!S_ISBLK(fd_stat.st_mode) && !S_ISCHR(fd_stat.st_mode)) {
+		fprintf(stderr, "`%s' is not a disk device\n", filename);
+		goto fd;
+	}
+
+	if (rt != RT_NONE) {
+		/* Make sure that @bdev->fd is backed by a USB device. */
+		struct usb_id id;
+		char bsd[64];
+		bool raw;
+		io_service_t media = 0;
+		bool is_usb = false;
+
+		if (bsd_name_from_filename(filename, bsd, sizeof(bsd), &raw))
+			media = media_from_bsd_name(bsd);
+		if (media) {
+			is_usb = usb_id_of_media(media, &id);
+			IOObjectRelease(media);
+		}
+		if (!is_usb) {
+			fprintf(stderr,
+				"Device `%s' is not backed by a USB device.\n"
+				"You must disable reset, run %s as follows:\n"
+				"%s --reset-type=%i %s\n",
+				filename, __progname, __progname, RT_NONE,
+				filename);
+			goto fd;
+		}
+	}
+
+	switch (rt) {
+	case RT_MANUAL_USB:
+		bdev->dev.reset	= bdev_manual_usb_reset;
+		break;
+	case RT_USB:
+		bdev->dev.reset = bdev_usb_reset;
+		break;
+	case RT_NONE:
+		bdev->dev.reset = bdev_none_reset;
+		break;
+	default:
+		assert(0);
+	}
+
+	/* Size in bytes = number of blocks * block size. */
+	assert(!ioctl(bdev->fd, DKIOCGETBLOCKCOUNT, &block_count));
+	assert(!ioctl(bdev->fd, DKIOCGETBLOCKSIZE, &block_size));
+	block_order = ilog2(block_size);
+	assert(block_size == (1U << block_order));
+	bdev->dev.block_order = block_order;
+	bdev->dev.size_byte = block_count << block_order;
+
+	bdev->dev.read_blocks = bdev_read_blocks;
+	bdev->dev.write_blocks = bdev_write_blocks;
+	bdev->dev.free = bdev_free;
+	bdev->dev.get_filename = bdev_get_filename;
+
+	return &bdev->dev;
+
+fd:
+	assert(!close(bdev->fd));
+filename:
+	free((void *)bdev->filename);
+bdev:
+	free(bdev);
+error:
+	return NULL;
+}
+
+#else	/* !__APPLE__ */
 
 struct device *create_block_device(const char *filename, enum reset_type rt)
 {
@@ -973,6 +1593,8 @@ bdev:
 error:
 	return NULL;
 }
+
+#endif	/* __APPLE__ */
 
 struct perf_device {
 	/* This must be the first field. See dev_pdev() for details. */
