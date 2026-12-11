@@ -8,3 +8,5 @@ a/
 cscope.out
 perf.data
 perf.data.old
+*.log
+.DS_Store
