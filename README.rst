@@ -367,6 +367,12 @@ Volker Runkel.
 written in Python and Qt5. Fake-USB-Tester supports ``f3write``, ``f3read``, 
 and ``f3probe``. Author: shampuan.
 
+`Fake Flash Finder <https://github.com/PandaWood/fake-flash-finder>`__ is a
+Linux GUI that uses Qt Quick, rewritten from F3 QT. Fake Flash Finder supports
+``f3write``, ``f3read``, ``f3probe``, and ``f3fix``. It lists only USB drives
+and memory cards, and asks for administrator access only for ``f3probe`` and
+``f3fix``. Author: Peter van der Woude.
+
 Please support the above projects by testing them and giving feedback to their
 authors. This will improve their code as it has improved mine.
 
