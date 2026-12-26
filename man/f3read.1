@@ -44,6 +44,30 @@ To read this flash drive:
       $ f3read /media/TEST
 .fam T
 .fi
+.SH RESULTS
+Each 512-byte sector written by \fBf3write\fP starts with its
+eight-byte offset in the test data.
+The remaining 504 bytes contain a pattern generated from that offset.
+\fBf3read\fP checks the offset against the expected position and
+compares the pattern with one generated from the stored offset.
+It stops comparing the sector once more than seven bits differ.
+.TP
+.B ok
+The offset and pattern both match.
+.TP
+.B corrupted
+More than seven bits differ in the pattern, regardless of the offset.
+.TP
+.B changed
+The offset matches and one to seven bits differ in the pattern.
+The summary calls these sectors \fBSlightly changed\fP.
+.TP
+.B overwritten
+The offset does not match, but at most seven bits differ from the
+pattern for the stored offset.
+.PP
+\fBData LOST\fP includes corrupted, changed and overwritten sectors.
+These counts alone do not identify the cause of the differences.
 .SH SEE ALSO
 For detailed information about the F3 tools, see:
 .PP
