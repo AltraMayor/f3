@@ -5,8 +5,8 @@
 .SH SYNOPSIS
 .nf
 .fam C
-\fBf3write\fP [\fB--start-at\fP=NUM] [\fB--end-at\fP=NUM] <PATH>
-\fBf3read\fP  [\fB--start-at\fP=NUM] [\fB--end-at\fP=NUM] <PATH>
+\fBf3write\fP [\fIOPTION\fP...] <PATH>
+\fBf3read\fP  [\fIOPTION\fP...] <PATH>
 .fam T
 .fi
 .fam T
@@ -22,12 +22,36 @@ files named N.h2w, where N is a number (i.e. /[0-9]+/).
 .PP
 WARNING: all data on the tested disk might be lost!
 .SH OPTIONS
+File numbers and rates must be positive integers.
+The first file number must not exceed the last.
+Rates are unlimited by default.
 .TP
-\fB--start-at\fP=NUM
-Initial number of file names. Default value is 1.
+\fB\-s\fP \fINUM\fP, \fB\-\-start\-at\fP=\fINUM\fP
+Start with file \fINUM\fP.h2w (default 1.h2w).
 .TP
-\fB--end-at\fP=NUM
-Final number of file names. Default value is "infinity".
+\fB\-e\fP \fINUM\fP, \fB\-\-end\-at\fP=\fINUM\fP
+Stop after file \fINUM\fP.h2w.
+By default, \fBf3write\fP fills the available space and \fBf3read\fP
+checks all matching files from the starting number onward.
+.TP
+\fB\-p\fP \fINUM\fP, \fB\-\-show\-progress\fP=\fINUM\fP
+Show progress if \fINUM\fP is nonzero, or hide it if zero.
+By default, show progress only when standard output is a terminal.
+.TP
+\fB\-r\fP \fIRATE\fP, \fB\-\-max\-read\-rate\fP=\fIRATE\fP
+Limit the read rate to \fIRATE\fP KiB/s (\fBf3read\fP only).
+.TP
+\fB\-w\fP \fIRATE\fP, \fB\-\-max\-write\-rate\fP=\fIRATE\fP
+Limit the write rate to \fIRATE\fP KiB/s (\fBf3write\fP only).
+.TP
+\fB\-?\fP, \fB\-\-help\fP
+Display help and exit.
+.TP
+\fB\-\-usage\fP
+Display a short usage message and exit.
+.TP
+\fB\-V\fP, \fB\-\-version\fP
+Display the program version and exit.
 .SH EXAMPLE
 To write over a flash drive mounted at /media/TEST:
 .PP
